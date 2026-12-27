@@ -1,7 +1,6 @@
 ---
 title: "Monte Carlo Portfolio Risk Simulation Project"
 author: "Sophia Stratis"
-date: "March 2026"
 output:
   pdf_document:
     latex_engine: xelatex
