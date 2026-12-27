@@ -1,0 +1,402 @@
+---
+title: "Monte Carlo Portfolio Risk Simulation Project"
+author: "Sophia Stratis"
+date: "March 2026"
+output:
+  pdf_document:
+    latex_engine: xelatex
+geometry: margin=2.5cm
+---
+
+```{r setup, include=FALSE}
+library(reticulate)
+knitr::opts_chunk$set(fig.align = "center", out.width = "80%",
+                      comment = "", results = "hold")
+```
+
+\newpage
+\tableofcontents
+\newpage
+
+# Overview
+
+This is a Python project that uses **Monte Carlo simulation** to estimate how much a portfolio of stocks and oil could lose over 10 trading days.
+
+It covers:
+
+- A simulation of 10,000 possible outcomes, with correlated holdings
+- Value at Risk (VaR) and expected shortfall (ES)
+- The benefit of diversification
+- A backtest, comparing VaR with real daily losses
+- Fat tails and stress tests, to show what the basic model misses
+
+Whilst the portfolio is an example to test, the prices are real and cover December 2016 to December 2022.
+
+# The Portfolio
+
+The portfolio is worth £100,000 and is split across four US stocks and Brent crude oil. Currency risk is ignored.
+
+```{python}
+import numpy as np
+from scipy.stats import norm
+
+names = ["Apple", "JPMorgan", "Coca-Cola", "ExxonMobil", "Brent oil"]
+values = np.array([30_000, 20_000, 20_000, 15_000, 15_000])   # in pounds
+
+dates = np.loadtxt("prices.csv", delimiter=",", skiprows=1, usecols=0, dtype=str)
+prices = np.loadtxt("prices.csv", delimiter=",", skiprows=1, usecols=range(1, 6))
+history = np.diff(np.log(prices), axis=0)      # daily log returns
+```
+
+```{python portfolio-table, echo=FALSE, results="asis"}
+print("| Holding | Value (£) | Weight (%) | Worst day (%) | Best day (%) |")
+print("|:---|---:|---:|---:|---:|")
+for i, name in enumerate(names):
+    r = (np.exp(history[:, i]) - 1) * 100
+    print(f"| {name} | {values[i]:,.0f} | {values[i] / values.sum() * 100:.0f} | {r.min():.1f} | {r.max():.1f} |")
+```
+
+Stock prices are adjusted for dividends.
+
+\newpage
+
+# The Model
+
+Each holding's daily log return is assumed to be normally distributed. With annual volatility $\sigma_i$ and 252 trading days per year, the return on holding $i$ on one day is
+
+$$r_i = -\tfrac{1}{2}\sigma_i^2\,\Delta t + \sigma_i\sqrt{\Delta t}\,Z_i, \qquad \Delta t = \tfrac{1}{252}$$
+
+The first term sets the expected gain to zero. Over 10 days the average return is small compared with volatility and hard to estimate and so is left out.
+
+The shocks $Z_i$ are correlated as the holdings tend to move together. If $C$ is the correlation matrix, its **Cholesky decomposition** is a lower triangular matrix $L$ with $LL^T = C$. Multiplying independent normal shocks $\varepsilon$ by $L$ gives shocks with the correlations:
+
+$$Z = L\varepsilon, \qquad \text{Cov}(Z) = L\,\text{Cov}(\varepsilon)\,L^T = LL^T = C$$
+
+```{python}
+def simulate_returns(vols, corr, days, n, rng, df=None):
+    """Daily log returns, with shape (n scenarios, days, holdings)."""
+    L = np.linalg.cholesky(corr)
+    shocks = rng.standard_normal((n, days, len(vols))) @ L.T
+    if df is not None:      # Student t shocks with the same volatility
+        shocks *= np.sqrt((df - 2) / rng.chisquare(df, (n, days, 1)))
+    return -vols**2 / 2 / 252 + vols * np.sqrt(1 / 252) * shocks
+
+def profit_and_loss(returns, values):
+    """Portfolio profit or loss in each scenario, with no trading."""
+    growth = np.exp(returns.sum(axis=1))
+    return (growth - 1) @ values
+```
+
+The `df` option replaces the normal distribution with a Student t distribution, which has larger tails.
+
+\newpage
+
+# Estimating the Inputs
+
+There are 1,500 daily returns, the first 1,000 are used to estimate volatility and correlation. The last 500 are used for the backtest.
+
+```{python}
+past, future = history[:1000], history[1000:]
+print(f"Estimation: {dates[1]} to {dates[1000]}")
+print(f"Backtest:   {dates[1001]} to {dates[1500]}")
+
+vols = past.std(axis=0, ddof=1) * np.sqrt(252)
+corr = np.corrcoef(past.T)
+```
+
+```{python estimate-table, echo=FALSE, results="asis"}
+print("| Holding | Volatility (%) | " + " | ".join(names) + " |")
+print("|:---|---:|" + "---:|" * 5)
+for i, name in enumerate(names):
+    print(f"| {name} | {vols[i] * 100:.0f} | " + " | ".join(f"{c:.2f}" for c in corr[i]) + " |")
+```
+
+Oil is by far the most volatile holding, but has low correlations with the stocks, which helps to spread risk. JPMorgan and ExxonMobil move together the most.
+
+The estimation period includes the Covid crash, which increases volatility.
+
+\newpage
+
+# Simulation
+
+```{python}
+rng = np.random.default_rng(42)      # fixed seed, so results can be repeated
+days, n = 10, 10_000
+returns = simulate_returns(vols, corr, days, n, rng)
+pnl = profit_and_loss(returns, values)
+
+print(f"Average profit or loss: £{pnl.mean():8,.0f}")
+print(f"Standard deviation:     £{pnl.std():8,.0f}")
+print(f"Worst scenario:         £{pnl.min():8,.0f}")
+```
+
+```{python paths-plot, echo=FALSE, results="hide"}
+import matplotlib.pyplot as plt
+BLUE, ORANGE, GREY = "#1f5fa8", "#d9730d", "#9aa5b1"
+
+def tidy(ax):
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.grid(axis="y", alpha=0.25)
+    ax.set_axisbelow(True)
+
+paths = np.exp(returns.cumsum(axis=1)) @ values / 1000
+paths = np.column_stack([np.full(n, values.sum() / 1000), paths])
+low, high = np.percentile(paths, [5, 95], axis=0)
+fig, ax = plt.subplots(figsize=(7, 3.4))
+ax.plot(paths[:200].T, color=GREY, linewidth=0.6, alpha=0.5)
+ax.plot([], [], color=GREY, label="200 of the 10,000 scenarios")
+ax.plot(low, color=BLUE, linewidth=2, label="Middle 90% of all scenarios")
+ax.plot(high, color=BLUE, linewidth=2)
+ax.set_xlabel("Trading day")
+ax.set_ylabel("Portfolio value (£ thousand)")
+ax.set_xlim(0, days)
+tidy(ax)
+ax.legend(frameon=False, loc="upper left")
+fig.tight_layout()
+plt.show()
+```
+
+\newpage
+
+# Value at Risk and Expected Shortfall
+
+**VaR** is the loss that is only exceeded with a small probability. For example, a 10-day 99% VaR is exceeded in 1% of scenarios. 
+**Expected shortfall** is the average loss in those worst scenarios. With loss $X = -\text{P\&L}$,
+
+$$\text{VaR}_\alpha = \text{the } \alpha \text{ quantile of } X, \qquad \text{ES}_\alpha = \mathbb{E}\left[X \mid X \ge \text{VaR}_\alpha\right]$$
+
+VaR does not describe how bad losses can get, but ES does, which is a reason the Basel market risk rules moved from VaR to 97.5% ES.
+
+```{python}
+def var_es(pnl, level):
+    losses = -pnl
+    var = np.quantile(losses, level)
+    return var, losses[losses >= var].mean()
+
+for level in [0.95, 0.975, 0.99]:
+    var, es = var_es(pnl, level)
+    print(f"{level:.1%}   VaR £{var:6,.0f}   ES £{es:6,.0f}")
+```
+
+```{python loss-plot, echo=FALSE, results="hide"}
+fig, ax = plt.subplots(figsize=(7, 3.4))
+var99, es99 = var_es(pnl, 0.99)
+bins = np.linspace(-20, 20, 81)
+ax.hist(np.clip(pnl / 1000, -19.9, 19.9), bins=bins, color=GREY, edgecolor="white", linewidth=0.5)
+top = ax.get_ylim()[1]
+for x, colour, label in [(var99, BLUE, "99% VaR"), (es99, ORANGE, "99% ES")]:
+    ax.axvline(-x / 1000, color=colour, linewidth=2, label=f"{label}: £{x:,.0f} loss")
+ax.set_xlabel("10-day profit or loss (£ thousand)")
+ax.set_ylabel("Number of scenarios")
+tidy(ax)
+ax.legend(frameon=False, loc="upper right")
+fig.tight_layout()
+plt.show()
+```
+
+## Simulation error
+
+Different random numbers give slightly different answers. Repeating the whole simulation 100 times shows how much VaR moves.
+
+```{python}
+repeats = [var_es(profit_and_loss(simulate_returns(vols, corr, days, n, rng),
+                                  values), 0.99)[0] for _ in range(100)]
+print(f"Average 99% VaR: £{np.mean(repeats):,.0f}")
+print(f"Typical error:   £{np.std(repeats):,.0f}")
+```
+
+The error falls with the square root of the number of scenarios, so halving it takes four times as many.
+
+\newpage
+
+# Diversification
+
+Each holding also has its own VaR. Adding these up ignores that the holdings rarely all fall together.
+
+```{python}
+holding_pnl = (np.exp(returns.sum(axis=1)) - 1) * values
+own_var = np.array([var_es(holding_pnl[:, i], 0.99)[0] for i in range(5)])
+portfolio_var = var_es(pnl, 0.99)[0]
+```
+
+```{python diversification-table, echo=FALSE, results="asis"}
+print("| Holding | 10-day 99% VaR (£) |")
+print("|:---|---:|")
+for name, v in zip(names, own_var):
+    print(f"| {name} | {v:,.0f} |")
+print(f"| Sum of the five | {own_var.sum():,.0f} |")
+print(f"| Diversification benefit | -{own_var.sum() - portfolio_var:,.0f} |")
+print(f"| **Portfolio** | **{portfolio_var:,.0f}** |")
+```
+
+Apple is twice the size of the oil position, but the two have similar VaRs because oil is much more volatile. The size of a position is therefore not a good measure of its risk on its own.
+
+\newpage
+
+# Backtest
+
+A backtest checks VaR against what happened next. The model's **1-day** VaR is compared with the 500 real days it has not seen. A day with a loss larger than VaR is called an **exception**.
+
+```{python}
+one_day = profit_and_loss(simulate_returns(vols, corr, 1, 100_000, rng), values)
+future_pnl = (np.exp(future) - 1) @ values
+
+for level in [0.95, 0.99]:
+    var = var_es(one_day, level)[0]
+    count = (-future_pnl > var).sum()
+    print(f"{level:.0%} VaR £{var:,.0f}: {count} exceptions, "
+          f"{500 * (1 - level):.0f} expected")
+```
+
+```{python backtest-plot, echo=FALSE, results="hide"}
+var = var_es(one_day, 0.99)[0]
+hit = -future_pnl > var
+day = np.arange(1, 501)
+fig, ax = plt.subplots(figsize=(7, 3.1))
+ax.vlines(day, 0, future_pnl / 1000, color=GREY, linewidth=0.8)
+ax.plot([], [], color=GREY, label="Daily profit or loss")
+ax.axhline(-var / 1000, color=BLUE, linewidth=2, label="99% VaR")
+ax.plot(day[hit], future_pnl[hit] / 1000, "o", color=ORANGE, markersize=7, label="Exception")
+ax.set_xlabel("Day in the backtest")
+ax.set_ylabel("£ thousand")
+ax.set_xlim(0, 501)
+tidy(ax)
+ax.legend(frameon=False, ncol=3, loc="lower center", bbox_to_anchor=(0.5, 1.0))
+fig.tight_layout()
+plt.show()
+```
+
+At the 95% level there are fewer exceptions than expected, so VaR was **too high** for this period. The likely reason is the Covid crash. The model therefore expects more volatility than there actually was in 2021 and 2022. At the 99% level, 3 out of 5 could have been chance.
+
+Estimating the inputs again without 2020 shows the effects:
+
+```{python}
+calm = past[dates[1:1001] < "2020-01-01"]
+calm_vols = calm.std(axis=0, ddof=1) * np.sqrt(252)
+calm_pnl = profit_and_loss(simulate_returns(
+    calm_vols, np.corrcoef(calm.T), 1, 100_000, rng), values)
+calm_var = var_es(calm_pnl, 0.99)[0]
+print(f"99% VaR without 2020: £{calm_var:,.0f}, "
+      f"{(-future_pnl > calm_var).sum()} exceptions")
+```
+
+VaR is far **too low**, with more than four times as many exceptions as expected. The same model can look too cautious or too risky depending on the period used to estimate it.
+
+\newpage
+
+# Heavy Tails
+
+The model assumes normal returns, but real returns usually have **heavy tails**, meaning extreme days happen more than a normal distribution predicts. The table compares three ways of measuring 1-day risk:
+
+- **Normal:** the main model
+- **Student t:** the same simulation with heavier-tailed shocks and the same volatility
+- **Historical:** the 1,000 real days used for estimation, with no model at all
+
+```{python}
+one_day_t = profit_and_loss(
+    simulate_returns(vols, corr, 1, 100_000, rng, df=4), values)
+past_pnl = (np.exp(past) - 1) @ values
+```
+
+```{python tails-table, echo=FALSE, results="asis"}
+print("| 1-day measure | Normal (£) | Student t (£) | Historical (£) |")
+print("|:---|---:|---:|---:|")
+for level in [0.95, 0.99]:
+    sets = [var_es(x, level) for x in (one_day, one_day_t, past_pnl)]
+    for j, label in enumerate(["VaR", "ES"]):
+        print(f"| {level:.0%} {label} | " + " | ".join(f"{x[j]:,.0f}" for x in sets) + " |")
+```
+
+At the 95% level the normal model gives a higher VaR than the real data. At the 99% level it is the other way round, and the real ES is almost twice the model's.
+
+The Student t model is closer at the 99% level, but still too low. The historical 99% figures come from only 10 days, most of them in the Covid crash, hence they are uncertain too.
+
+\newpage
+
+# Stress Tests
+
+Stress tests ask what happens in a crisis, without giving it a probability.
+
+**1. The worst 10 days in the data** - This replays the 10-day period that would have cost the portfolio the most.
+
+```{python}
+ten_day = prices[days:] / prices[:-days] - 1
+ten_day_pnl = ten_day @ values
+w = ten_day_pnl.argmin()
+print(f"{dates[w]} to {dates[w + days]}: loss of £{-ten_day_pnl[w]:,.0f}, "
+      f"or {-ten_day_pnl[w] / portfolio_var:.1f} times the 99% VaR")
+for name, change in zip(names, ten_day[w]):
+    print(f"  {name:<11} {change:7.1%}")
+```
+
+All five holdings fell together in the Covid crash, so diversification gave little protection. The loss is almost three times VaR, despite these days being part of the data used to estimate it.
+
+**2. Higher volatility and correlation** - All volatilities double and every correlation moves halfway to 1. The simulation is then run again.
+
+```{python}
+stressed_corr = (corr + 1) / 2
+stressed = profit_and_loss(
+    simulate_returns(2 * vols, stressed_corr, days, n, rng), values)
+stressed_var, stressed_es = var_es(stressed, 0.99)
+print(f"Stressed 99% VaR: £{stressed_var:,.0f} (was £{portfolio_var:,.0f})")
+print(f"Stressed 99% ES:  £{stressed_es:,.0f}")
+```
+
+Doubling volatility would roughly double VaR. The rest of the increase comes from correlation, because diversification helps less when everything falls together.
+
+\newpage
+
+# Testing
+
+These tests stop the report from being generated if any fail.
+
+```{python}
+check = np.random.default_rng(1)
+big = simulate_returns(vols, corr, 1, 200_000, check)[:, 0, :]
+
+# 1. Simulated returns have the volatilities and correlations we asked for
+assert np.allclose(big.std(axis=0) * np.sqrt(252), vols, rtol=0.01)
+assert np.allclose(np.corrcoef(big.T), corr, atol=0.01)
+
+# 2. Student t shocks keep the same volatility
+big_t = simulate_returns(vols, corr, 1, 200_000, check, df=4)[:, 0, :]
+assert np.allclose(big_t.std(axis=0) * np.sqrt(252), vols, rtol=0.05)
+
+# 3. The average profit or loss is zero, within simulation error
+assert abs(pnl.mean()) < 4 * pnl.std() / np.sqrt(n)
+
+# 4. One holding's VaR matches its exact formula
+s = vols[0] * np.sqrt(1 / 252)
+exact = 1 - np.exp(-s**2 / 2 + s * norm.ppf(0.01))
+simulated = var_es(np.exp(big[:, 0]) - 1, 0.99)[0]
+assert np.isclose(simulated, exact, rtol=0.02)
+
+# 5. Portfolio VaR is close to the variance-covariance formula
+cov = np.outer(vols, vols) * corr * days / 252
+formula = norm.ppf(0.99) * np.sqrt(values @ cov @ values)
+assert np.isclose(np.mean(repeats), formula, rtol=0.05)
+
+# 6. ES is at least VaR, and diversification reduces risk
+assert all(var_es(pnl, a)[1] >= var_es(pnl, a)[0] for a in [0.95, 0.99])
+assert portfolio_var < own_var.sum()
+
+print("All checks passed")
+```
+
+\newpage
+
+# Limitations
+
+- **Old data** - Prices stop in December 2022, so the results describe that period, not today's risk.
+- **Normal returns** - The main model understates extreme losses, as the Heavy Tails section shows.
+- **Constant volatility and correlation** - In real markets both change over time, and often rise in a crisis.
+- **No trading** - The holdings stay fixed for 10 days, and the cost of selling in a falling market is ignored.
+- **Oil prices** - The Brent series is a spot price. An investor would usually hold futures or a fund, which behave differently. It is also set earlier in the day than US stock closing prices, which can make the correlations too low.
+- **No options** - Every holding gains or loses in line with its price. Options would need to be repriced in each scenario.
+
+# References
+
+- Glasserman, P. (2003). *Monte Carlo Methods in Financial Engineering*. Springer.
+- Basel Committee on Banking Supervision (2019). *Minimum capital requirements for market risk*. Bank for International Settlements.
+- Stock prices: the example S&P 500 dataset in [skfolio](https://github.com/skfolio/skfolio), an open-source Python library.
+- Brent prices: [US Energy Information Administration](https://www.eia.gov/dnav/pet/hist/RBRTEd.htm), from the [oil-prices](https://github.com/datasets/oil-prices) dataset.
